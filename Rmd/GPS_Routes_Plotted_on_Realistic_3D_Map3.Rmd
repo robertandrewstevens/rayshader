@@ -1,0 +1,320 @@
+---
+title: "2018 Idaho 2 Wheat 3D Plot Color Coded by Yield"
+author: "Robert A. Stevens"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  path1: "//iso19prod/IntelligentCombine/HA/ISE/reports/data/results/Idaho/data/"
+  file1: "2018_Idaho_2_SQL-HA4.csv"
+  tzone: "America/Boise"
+  zlevel: 15
+  zscale: 0.25
+---
+
+```{r, comment=NA, echo=FALSE, warning=FALSE, message=FALSE}
+knitr::opts_chunk$set(
+  comment = NA, 
+  echo = TRUE, 
+  warning = FALSE, 
+  message = FALSE,
+  fig.height = 8.5, 
+  fig.width = 11
+)
+
+#library(elevatr)
+library(rayshader)
+library(imager)
+library(ggmap)
+library(XML)
+library(sp)
+library(rgl)
+library(raster)
+library(plyr)
+library(magick)
+library(tidyverse)
+library(geoviz)     # for `raster_zscale` function
+library(colorRamps) # for matlab.like(...)
+library(akima)
+library(Imap)       # for 'gdist'
+
+register_google(key = Sys.getenv("google_API_key"))
+
+use_zscale <- params$zscale
+```
+
+Adapted from **GPS Routes Plotted on Realistic 3D Map: Guide to creating 3D maps of GPS routes using `rayshader`**
+
+https://www.elizabetheaster.com/blog/2019/07/19/GPS_Routes_Plotted_on_Realistic_3D_Map
+
+By Elizabeth Easter, Jul 19, 2019
+
+## Introduction
+
+Going into this project I had a vision of somehow plotting my cycling routes on a realistic 3D map. Previously, I had mapped my routes on a 2D map to create a heat map but I felt like something was missing. It occurred to me that I had the elevation data for all of these routes, and it seemed likely that open source elevation data was available. Eventually I came across the [rayshader](https://github.com/tylermorganwall/rayshader) package and was blown away; it was exactly what I was looking for to create the 3D map. This article will go through how to create your own 3D mapped route. The source code is available on my [GitHub page](https://github.com/edeaster/Routes3D).
+
+## Steps
+
+1. Load the route and extract the latitude and longitude
+
+2. Select the map region
+
+3. Get the elevation data
+
+4. Get the overlay image
+
+5. Plot the 3D map using `rayshader`
+
+6. Plot the 3D route line
+
+## Load route and extract the latitude and longitude
+
+If you are using a route recorded on a Garmin device, simply go to the activity you would like to plot in Garmin connect and download the `gpx` file for that activity. If you are using a different GPS device, you will need to get the `gpx` file for the route. The file I chose is from a route I did last summer that went up Mt. Mitchell. Generally, the larger the elevations differences are the more interesting the 3D map will be. The `gpx` file format is `xml`, so the `XML` package in R can be used to extract the necessary information. From there the data will be organized in a data frame for easy access. The data from the `gpx` file may differ based on what devices you have connected to your GPS, so your data might also include power or speed. If this is the case, adjust your data frame accordingly.
+
+```{r}
+ha <- read.csv(paste0(params$path1, params$file1), header = TRUE, as.is = TRUE)
+
+ha$DateTime <- with(
+  ha, 
+  .POSIXct(ISOdatetime(gpsy, gpsm, gpsd, gpsh, gpsmi, gpss, tz = "GMT"), tz = params$tzone)
+)
+
+ha <- ha %>%
+  dplyr::filter(lon <= -113.0615) # remove RHS of field
+```
+
+```{r}
+gpx <- ha %>%
+  dplyr::select(DateTime, can_altitude_itc, yield0, yield3, lat, lon)
+
+names(gpx) <- c("time", "ele", "yield", "adjusted", "lat", "lon")
+
+# Convert column classes 
+gpx[3:6] <- data.matrix(gpx[3:6])
+sapply(gpx[3:6], class)
+```
+
+```{r}
+gpx[3:6] <- as.numeric(unlist(gpx[3:6]))
+gpx$ele  <- as.numeric(gpx$ele)
+
+gpx <- gpx[ , c("time", "yield", "adjusted", "lon", "lat", "ele")]
+```
+
+## Select the map region
+
+Once the data is loaded into the data frame you will have access to the latitude and longitude values for that route. We will use the minimum and maximum for latitude and longitude to select the region for the 3D map.
+
+```{r}		
+lat_min <- min(gpx$lat, na.rm = TRUE)
+lat_max <- max(gpx$lat, na.rm = TRUE)
+lon_min <- min(gpx$lon, na.rm = TRUE)
+lon_max <- max(gpx$lon, na.rm = TRUE)
+```
+
+## Get the elevation data
+
+The next step is to get the elevation data. Using the `elevatr` package, which pulls the data from AWS tiles makes this step straightforward. We will input the minimum and maximum for latitude and longitude and a coordinate reference system. The z factor goes from 0-14 and affects the resolution for the elevation data with 14 being the highest resolution. The next step is to get the dimensions of the raster. This will be important for overlaying an image of the DEM (digital elevation map). `rayshader` requires a matrix input so the raster is converted to a matrix.
+
+```{r}		
+gridSize <- 3 # meters, consider 10 or hwi
+
+# xinc = number of X-axis increments for grid
+xdist1 <- gdist(lon_min, lat_min, lon_max, lat_min, units = "m") 
+xdist2 <- gdist(lon_min, lat_max, lon_max, lat_max, units = "m") 
+xdist  <- max(xdist1, xdist2)
+xinc   <- round(xdist/gridSize, -1) 
+
+# yinc = number of Y-axis increments for grid
+ydist1 <- gdist(lon_min, lat_min, lon_min, lat_max, units = "m") 
+ydist2 <- gdist(lon_max, lat_min, lon_max, lat_max, units = "m") 
+ydist  <- max(ydist1, ydist2)
+yinc   <- round(ydist/gridSize, -1) 
+
+grd <- expand.grid(
+  x = seq(lon_min, lon_max, length = xinc), 
+  y = seq(lat_min, lat_max, length = yinc)
+)
+
+res <- with(gpx,
+  interpp(
+    lon, 
+    lat, 
+    ele, 
+    xo = grd$x, 
+    yo = grd$y, 
+    duplicate = "mean"
+  )
+)
+
+elev_img <- with(res, 
+  raster(
+    matrix(z, ncol = xinc, nrow = yinc, byrow = TRUE), 
+    xmn = min(x), 
+    xmx = max(x),
+    ymn = min(y), 
+    ymx = max(y)
+  )
+)
+
+elev <- raster::writeRaster(elev_img, "elevation.tif", overwrite = TRUE)
+dim <- dim(elev)
+
+elev_matrix <- matrix(
+  raster::extract(elev_img, raster::extent(elev_img), buffer = 1000), 
+  nrow = ncol(elev_img), 
+  ncol = nrow(elev_img)
+)
+```
+
+Saved file:
+
+```{r}
+plot(elev)
+elev
+```
+
+## Get the overlay image
+
+The clearest satellite image for the area I was interested in was from google maps. Obtaining the images from google maps can be a bit of a pain. I used the `ggmap` package to do this. Before you can use the `get_googlemap()` function you will have to register with google. That process is documented [here](https://github.com/dkahle/ggmap). The next issue is that the google maps API doesn’t let you use a bounding box to obtain the area you want. Instead, it uses a center point and zoom to define the area. To get right bounding box, the center and zoom are set to return a raster that is larger than the desired `bbox`. The next step is to crop the raster to the desired coordinates and save the image as a `png`. For the region I selected the image was a bit dark when overlaid on the 3D map so I added filters and increased the contrast and brightness.
+
+```{r}	
+lon_cen <- ((lon_max - lon_min)/2) + lon_min
+lat_cen <- ((lat_max - lat_min)/2) + lat_min
+mt_mit_map <- get_googlemap(
+  center = c(lon = lon_cen , lat = lat_cen), 
+  zoom = params$zlevel, 
+  maptype = "satellite", 
+  color = "color"
+)
+
+# Plot overlay image and crop to the correct dimensions
+png("overlay_image.png", width = dim[2], height = dim[1], units = "px", type = "cairo-png")
+
+ggmap(mt_mit_map) +
+  scale_x_continuous(limits = c(lon_min, lon_max), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(lat_min, lat_max), expand = c(0, 0)) +
+  theme(
+    axis.line = element_blank(),
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    plot.margin = unit(c(0, 0, -1, -1), 'lines')
+	) +
+  xlab('') +
+  ylab('')
+
+dev.off()
+
+# Edit Image
+image <- "overlay_image.png"
+image <- image_read(image)
+green<- image_colorize(image = image, "#08c72e", opacity = 2 )
+yellow <- image_colorize(image = green, "#eaf518", opacity = 6 )
+contrast<- image_contrast(yellow, sharpen = 10)
+final <- image_modulate(contrast, brightness = 120)
+image_write(final, path = "overlay_image.png")
+
+overlay_file <- "overlay_image.png"
+overlay_img <- png::readPNG(overlay_file)
+```
+
+Saved file:
+
+![](overlay_image.png)
+
+## Plot the 3D map using `rayshader`
+
+Below is the resulting 3D map without the overlay image. Once you run the code, you will be able to rotate the map in 3D. This map does not look very realistic since the region I mapped was located in the blue ridge mountains.
+
+```{r}	
+# Calculate rayshader layers
+ambmat <- ambient_shade(elev_matrix, zscale = use_zscale)
+raymat <- ray_shade(elev_matrix, zscale = use_zscale, lambert = TRUE)
+
+# Create the 3D Map
+rgl::clear3d()
+elev_matrix %>% 
+  sphere_shade(texture = "imhof4") %>% 
+  add_shadow(raymat, max_darken = 0.5) %>%
+  add_shadow(ambmat, max_darken = 0.5) %>%
+  plot_3d(elev_matrix, zscale = use_zscale)
+
+render_snapshot("3D_map_overlay1.png")
+```
+
+Saved file:
+
+![](3D_map_overlay1.png)
+
+Adding the overlay image in `rayshader` is quite easy.
+
+```{r}	
+# Calculate rayshader layers
+ambmat <- ambient_shade(elev_matrix, zscale = use_zscale)
+raymat <- ray_shade(elev_matrix, zscale = use_zscale, lambert = TRUE)
+
+# Create the 3D Map
+rgl::clear3d()
+elev_matrix %>% 
+  sphere_shade(texture = "imhof4") %>% 
+  add_overlay(overlay_img, alphalayer = 0.9) %>%
+  add_shadow(raymat, max_darken = 0.5) %>%
+	add_shadow(ambmat, max_darken = 0.5) %>%
+	plot_3d(elev_matrix, zscale = use_zscale)
+
+render_snapshot("3D_map_overlay2.png")
+```
+
+Saved file:
+
+![](3D_map_overlay2.png)
+
+That looks pretty good. Next, we’ll add the GPS route.
+
+## Plot the 3D route line
+
+The `rayshader` package uses the `rgl` package to plot in 3D, so the `rgl` package can be used to plot the route as well. We will use the `rgl::lines3d()` function. This function takes x, y, z arguments, where x is the longitude, y is the latitude, and z is the elevation. The map from `rayshader` is created using a raster matrix. This means that each cell has an elevation value and each cell represents a width and length value in the real world (e.g. a cell may represent a 1m x 1m piece of land). So, the latitude and longitude values from the route need to be converted to the correct cell to be plotted. This is done by subtracting the longitude minimum from each longitude value and dividing by the cell size in the longitude direction. The same is done for the latitude values. Then the elevation values are extracted from the elevation raster at the latitude/longitude coordinates on the route.
+
+```{r}	
+# Convert lat and lon to rayshader grid
+xmin <- elev_img@extent@xmin
+ymin <- elev_img@extent@ymin
+
+xmin_vec <- rep(xmin, length(gpx$lon))
+ymin_vec <- rep(ymin, length(gpx$lat))
+
+x <- (gpx$lon - xmin_vec)/res(elev_img)[1]
+y <- (gpx$lat - ymin_vec)/res(elev_img)[2]
+z <- raster::extract(elev_img, gpx[ , c(4, 5)])
+
+ncolors <- 100
+
+minZ <- min(gpx$yield, na.rm = TRUE)
+maxZ <- max(gpx$yield, na.rm = TRUE)
+
+#m <- (1 - 100)/(maxZ - minZ)
+m <- (100 - 1)/(maxZ - minZ)
+#b <- 1 - m*maxZ
+b <- 1
+gpx$index <- m*gpx$yield + b
+#gpx$color <- terrain.colors(ncolors)[round(gpx$index)]
+gpx$color <- matlab.like(ncolors)[round(gpx$index)]
+
+# Plot the route in 3D
+rgl::points3d(
+  x,
+  (z + 0.001)/use_zscale, 
+  -y,
+  color = gpx$color, 
+  add = TRUE
+)
+
+render_snapshot("3D_map_overlay3.png")
+```
+
+Saved file:
+
+![](3D_map_overlay3.png)
+
+## Conclusion
+
+That is it for this post. There is a lot more that can be done using the `rayshader` package. I hope you learned something useful!

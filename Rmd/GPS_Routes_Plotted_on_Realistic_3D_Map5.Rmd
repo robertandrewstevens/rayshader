@@ -1,0 +1,246 @@
+---
+title: "2018 Idaho 2 Wheat 3D Plot Using Speed Variation for Z-axis"
+author: "Robert A. Stevens"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  path1: "//iso19prod/IntelligentCombine/HA/ISE/reports/data/results/Idaho/Simulation_2019_07/"
+  file1: "flp_map_data_Idaho_Simulation_2019_07_ep80.csv"
+  tzone: "America/Boise"
+  zlevel: 15
+  zscale: 0.25
+  pc_raw: 0.90
+---
+
+```{r, comment=NA, echo=FALSE, warning=FALSE, message=FALSE}
+knitr::opts_chunk$set(
+  comment = NA, 
+  echo = FALSE, 
+  warning = FALSE, 
+  message = FALSE,
+  fig.height = 8.5, 
+  fig.width = 11
+)
+
+#library(elevatr)
+library(rayshader)
+library(imager)
+library(ggmap)
+library(XML)
+library(sp)
+library(rgl)
+library(raster)
+library(plyr)
+library(magick)
+library(tidyverse)
+library(geoviz)     # for `raster_zscale` function
+library(colorRamps) # for matlab.like(...)
+library(akima)
+library(Imap)       # for 'gdist'
+
+register_google(key = Sys.getenv("google_API_key"))
+
+use_zscale <- params$zscale
+pc_raw <- params$pc_raw
+```
+
+## Introduction
+
+Adapted from **GPS Routes Plotted on Realistic 3D Map: Guide to creating 3D maps of GPS routes using `rayshader`**
+
+https://www.elizabetheaster.com/blog/2019/07/19/GPS_Routes_Plotted_on_Realistic_3D_Map
+
+By Elizabeth Easter, Jul 19, 2019
+
+## Steps
+
+1. Load the route and extract the latitude and longitude
+
+2. Select the map region
+
+3. Get the elevation data
+
+4. Get the overlay image
+
+5. Plot the 3D map using `rayshader`
+
+## Load route and extract the latitude and longitude
+
+```{r}
+ha <- read.csv(paste0(params$path1, params$file1), header = TRUE, as.is = TRUE)
+
+# ha$DateTime <- with(
+#   ha, 
+#   .POSIXct(ISOdatetime(gpsy, gpsm, gpsd, gpsh, gpsmi, gpss, tz = "GMT"), tz = params$tzone)
+# )
+
+ha <- ha %>%
+  dplyr::filter(lon <= -113.0615) # remove RHS of field
+```
+
+```{r}
+gpx <- ha %>%
+  dplyr::select(lon, lat, a, sp_var, esw_sum, epp_sd)
+
+names(gpx) <- c("lon", "lat", "ele", "sp_var", "esw_sum", "epp_sd")
+
+#sapply(gpx, class)
+```
+
+## Select the map region
+
+```{r}		
+lat_min <- min(gpx$lat, na.rm = TRUE)
+lat_max <- max(gpx$lat, na.rm = TRUE)
+lon_min <- min(gpx$lon, na.rm = TRUE)
+lon_max <- max(gpx$lon, na.rm = TRUE)
+```
+
+## Get the elevation data
+
+```{r}		
+gridSize <- 3 # meters, consider 10 or hwi
+
+# xinc = number of X-axis increments for grid
+xdist1 <- gdist(lon_min, lat_min, lon_max, lat_min, units = "m") 
+xdist2 <- gdist(lon_min, lat_max, lon_max, lat_max, units = "m") 
+xdist  <- max(xdist1, xdist2)
+xinc   <- round(xdist/gridSize, -1) 
+
+# yinc = number of Y-axis increments for grid
+ydist1 <- gdist(lon_min, lat_min, lon_min, lat_max, units = "m") 
+ydist2 <- gdist(lon_max, lat_min, lon_max, lat_max, units = "m") 
+ydist  <- max(ydist1, ydist2)
+yinc   <- round(ydist/gridSize, -1) 
+
+grd <- expand.grid(
+  x = seq(lon_min, lon_max, length = xinc), 
+  y = seq(lat_min, lat_max, length = yinc)
+)
+
+res <- with(gpx,
+  interpp(
+    lon, 
+    lat, 
+    sp_var, 
+    xo = grd$x, 
+    yo = grd$y, 
+    duplicate = "mean"
+  )
+)
+
+elev_img <- with(res, 
+  raster(
+    matrix(z, ncol = xinc, nrow = yinc, byrow = TRUE), 
+    xmn = min(x), 
+    xmx = max(x),
+    ymn = min(y), 
+    ymx = max(y)
+  )
+)
+
+elev <- raster::writeRaster(elev_img, "elevation.tif", overwrite = TRUE)
+dim <- dim(elev)
+
+elev_matrix <- matrix(
+  raster::extract(elev_img, raster::extent(elev_img), buffer = 1000), 
+  nrow = ncol(elev_img), 
+  ncol = nrow(elev_img)
+)
+```
+
+Saved file:
+
+```{r}
+plot(elev)
+elev
+```
+
+## Get the overlay image
+
+```{r}	
+lon_cen <- ((lon_max - lon_min)/2) + lon_min
+lat_cen <- ((lat_max - lat_min)/2) + lat_min
+mt_mit_map <- get_googlemap(
+  center = c(lon = lon_cen , lat = lat_cen), 
+  zoom = params$zlevel, 
+  maptype = "satellite", 
+  color = "color"
+)
+
+# Plot overlay image and crop to the correct dimensions
+png("overlay_image.png", width = dim[2], height = dim[1], units = "px", type = "cairo-png")
+
+ggmap(mt_mit_map) +
+  scale_x_continuous(limits = c(lon_min, lon_max), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(lat_min, lat_max), expand = c(0, 0)) +
+  theme(
+    axis.line = element_blank(),
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    plot.margin = unit(c(0, 0, -1, -1), 'lines')
+	) +
+  xlab('') +
+  ylab('')
+
+dev.off()
+
+# Edit Image
+image <- "overlay_image.png"
+image <- image_read(image)
+green<- image_colorize(image = image, "#08c72e", opacity = 2 )
+yellow <- image_colorize(image = green, "#eaf518", opacity = 6 )
+contrast<- image_contrast(yellow, sharpen = 10)
+final <- image_modulate(contrast, brightness = 120)
+image_write(final, path = "overlay_image.png")
+
+overlay_file <- "overlay_image.png"
+overlay_img <- png::readPNG(overlay_file)
+```
+
+Saved file:
+
+![](overlay_image.png)
+
+## Plot the 3D map using `rayshader`
+
+```{r}	
+# Calculate rayshader layers
+ambmat <- ambient_shade(elev_matrix, zscale = use_zscale)
+raymat <- ray_shade(elev_matrix, zscale = use_zscale, lambert = TRUE)
+
+# Create the 3D Map
+rgl::clear3d()
+elev_matrix %>% 
+  sphere_shade(texture = "imhof4") %>% 
+  add_shadow(raymat, max_darken = 0.5) %>%
+  add_shadow(ambmat, max_darken = 0.5) %>%
+  plot_3d(elev_matrix, zscale = use_zscale)
+
+render_snapshot("3D_map_overlay1.png")
+```
+
+Saved file:
+
+![](3D_map_overlay1.png)
+
+```{r}	
+# Calculate rayshader layers
+ambmat <- ambient_shade(elev_matrix, zscale = use_zscale)
+raymat <- ray_shade(elev_matrix, zscale = use_zscale, lambert = TRUE)
+
+# Create the 3D Map
+rgl::clear3d()
+elev_matrix %>% 
+  sphere_shade(texture = "imhof4") %>% 
+  add_overlay(overlay_img, alphalayer = 0.9) %>%
+  add_shadow(raymat, max_darken = 0.5) %>%
+	add_shadow(ambmat, max_darken = 0.5) %>%
+	plot_3d(elev_matrix, zscale = use_zscale)
+
+render_snapshot("3D_map_overlay2.png")
+```
+
+Saved file:
+
+![](3D_map_overlay2.png)

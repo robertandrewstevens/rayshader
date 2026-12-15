@@ -1,0 +1,779 @@
+---
+title: "2018 Texas Wheat Field 11N Maps"
+author: "Robert A. Stevens"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  crop:   "Wheat"
+  path1:  "//iso19prod/IntelligentCombine/Predictive_Maps/2018_Maps/WP4_Texas18_Planet_Comparison/From_ISU_FTP_Site"
+  file1:  "11NwheatHarvest"
+  path2:  "//iso19prod/IntelligentCombine/Predictive_Maps/2018_Maps/WP4_Texas18_Planet_Comparison/Vista/"
+  file2:  "TEXA18_WHEAT_TX1_11N_YIELD_SIM_RUN_I.TIF"
+  time_zone: "America/Boise"
+  zoom: 16
+  pn: 0.01
+  dis_fact: 10
+---
+
+**Purpose:** 
+
+Compare Vista Predicted Yield to As Harvested and Post-Calibration Yield and hand-harvested Ground Truth samples:
+
+- As Harvested = Unsmoothed Gen 4 Yield
+
+- Post-cal = Smoothed Gen 4 Yield
+
+- Predicted = Vista Predicted Yield
+
+- yield = Hand-harvested Ground Truth samples
+
+**Changes:**
+
+1. Added revised version of 3-way side-by-side comparison with Ground Truth points
+
+**To Do:**
+
+1. Investigate alternative geospatial data structures and visualization to see if Ground Truth points appear inside field borders
+
+```{r, echo=FALSE}
+knitr::opts_chunk$set(
+  comment = NA, 
+  echo = FALSE, 
+  warning = FALSE, 
+  message = FALSE, 
+  fig.width = 11, 
+  fig.height = 8.5
+)
+```
+
+```{r}
+#library(RPostgreSQL) # connect to AWS data tables
+library(ggplot2)     # Used for plots to visually check
+library(maps)        # correct Lon/Lat projections for ggplot2 coord_map()
+library(tidyverse)
+library(dbplyr)
+#library(DBI)  
+#library(odbc) 
+library(mgcv) # for 'gam'
+
+library(lubridate)  # for 'ymd_hms'
+library(ggmap)      # Used for Google Earth style plots
+library(colorRamps) # for matlab.like(...)
+library(skimr)
+library(rgdal) ##  Cannot create RasterLayer object from this file; perhaps you need to install rgdal first
+library(raster) 
+library(spatialEco)
+library(akima)
+library(rasterVis)
+library(gridExtra) # for 'grid.arrange'
+
+library(RJSONIO)    # fix issue with ggmap and proxy server with RMarkdown?
+library(RCurl)      # fix issue with ggmap and proxy server with RMarkdown?
+library(here)       # for 'here' function (directory/paths)
+library(GGally)     # for 'ggpairs' function
+library(viridis)  # better colors for everyone
+library(ggthemes) # theme_map()
+
+library(rayshader)
+#library(magrittr)
+#library(raster)
+
+options(width = 120, max.print = 10000)
+
+#Sys.setenv("http_proxy" = "http://proxyapp.dx.deere.com:80/")
+#register_google(key = "AIzaSyBVVLVIW0bpQf6C7oZzwGLVYk-F4YKdw1g")
+
+# CRS - Coordinate Reference System 
+# WGS84 - commonly used CRS in U.S. 
+geo.prj <- "+proj=longlat +datum=WGS84 +ellps=WGS84 +towgs84=0,0,0"  
+
+ncolors <- 100
+
+# convert from bu/ac to t/ha
+
+# Barley, Corn, Soybeans, Wheat at
+# http://www.agrimoney.com/calculator/
+# Canola at
+# https://www.extension.iastate.edu/agdm/wholefarm/xls/c6-80conversions.xls
+
+# cf = conversion factor for 1 metric ton/hectare 
+cf <- case_when(
+  params$crop == "Barley"   ~ 18.5915, 
+  params$crop == "Canola"   ~ 17.8436, 
+  params$crop == "Corn"     ~ 15.9320, 
+  params$crop == "Soybeans" ~ 14.8700, 
+  params$crop == "Wheat"    ~ 14.8700, 
+  TRUE ~ NA_real_
+)
+```
+
+## Import
+
+1. Predicted Yield: `r params$file2`
+
+- Use dimensions for As Harvested raster
+
+```{r}
+# read geoTIFF file as raster image 
+vista <- raster(paste0(params$path2, params$file2)) 
+plot(trim(vista), axes = FALSE, box = FALSE)
+vista
+```
+
+```{r}
+# Reduce grid size and use dimensions for As Harvested raster
+#vista <- disaggregate(vista, fact = params$dis_fact)
+#vista <- disaggregate(vista, fact = params$dis_fact, method="bilinear")
+
+#plot(trim(vista), axes = FALSE, box = FALSE)
+#vista
+```
+
+2. G4 Display Yield: `r params$file1`
+
+```{r}
+# read geoTIFF file as raster image 
+#g4d <- raster(paste0(params$path2, params$file2)) 
+shp <- readOGR(params$path1, params$file1)
+
+r <- raster(nrow = nrow(vista), ncol = ncol(vista))
+#r <- raster(nrow = 2*nrow(vista), ncol = 2*ncol(vista)) # use to eliminate gaps in rater and match 100% of hand-harvested?
+extent(r) <- extent(shp)
+
+g4d <- rasterize(shp, r, 'Yld_Vol_Dr')
+plot(trim(g4d), axes = FALSE, box = FALSE)
+g4d
+```
+
+3. Hand-harvested Ground Truth samples
+
+```{r import}
+texas <- read_csv(here("data/2018-07-16_HDYieldPoints_data.csv"))
+```
+
+## Tidy
+
+1. Ground Truth Yield: Use field "L11", remove row with missing lon/lat and yield values from ground truth and convert ground truth yield to t/ha
+
+```{r}
+texas <- texas %>%
+  dplyr::filter(field == "L11") %>%
+  dplyr::filter(!is.na(lat)) %>%
+  dplyr::filter(!is.na(yield)) 
+
+texas$yield <- texas$yield/cf # convert from bu/ac to metric ton/hectare 
+```
+
+```{r}
+# Summary using 'skimr' package's 'skim'  function
+#skim_with(integer = list(hist = NULL, p25 = NULL, p50 = NULL, p75 = NULL))
+#skim_with(numeric = list(hist = NULL, p25 = NULL, p50 = NULL, p75 = NULL))
+skim_with(integer = list(hist = NULL))
+skim_with(numeric = list(hist = NULL))
+skim(texas) %>% skimr::kable()
+```
+
+```{r}
+texas %>%
+  dplyr::select(mass, yield, height, ndvi) %>%
+  ggpairs()
+```
+
+2. G4 Display Dry Yield
+
+```{r}
+# remove any values less than 0 (sometimes used as an error code or missing value indicator)
+g4d[g4d < 0] <- 0 
+
+g4d <- g4d/cf # convert from bu/ac to metric ton/hectare 
+
+plot(trim(g4d))
+g4d
+```
+
+```{r}
+#g4d2 <- projectRaster(g4d, crs = geo.prj)
+g4d2 <- g4d
+minZ <- min(minValue(g4d2), min(texas$yield, na.rm = TRUE))
+maxZ <- max(maxValue(g4d2), max(texas$yield, na.rm = TRUE))
+#texas$color <- terrain.colors(ncolors)[round((texas$yield - minZ)/(maxZ - minZ)*ncolors)]
+m <- (1 - 100)/(maxZ - minZ)
+b <- 1 - m*maxZ
+texas$index <- m*texas$yield + b
+texas$color <- terrain.colors(ncolors)[round(texas$index)]
+
+plot(trim(g4d2), axes = FALSE, box = FALSE, col = rev(terrain.colors(ncolors)), zlim = c(minZ, maxZ))
+points(texas$lon, texas$lat, col = texas$color, pch = 19)
+points(texas$lon, texas$lat)
+```
+
+3. Predicted Yield
+
+```{r}
+# remove any values less than 0 (sometimes used as an error code or missing value indicator)
+vista[vista < 0] <- 0 
+
+# Transform geoTIF data to WGS84 projection 
+vista2 <- projectRaster(vista, crs = CRS(geo.prj))
+plot(trim(vista2), axes = FALSE, box = FALSE)
+vista2
+```
+
+```{r}
+# Transform geoTIF data to WGS84 projection 
+vista2_data <- rasterToPolygons(vista2) 
+vista2_data <- spTransform(vista2_data, CRS(geo.prj))
+vista2_data
+
+#vista2a <- projectRaster(vista2, crs = geo.prj)
+minZ <- min(minValue(vista2), min(texas$yield, na.rm = TRUE))
+maxZ <- max(maxValue(vista2), max(texas$yield, na.rm = TRUE))
+#texas$color <- terrain.colors(ncolors)[round((texas$yield - minZ)/(maxZ - minZ)*ncolors)]
+m <- (1 - 100)/(maxZ - minZ)
+b <- 1 - m*maxZ
+texas$index <- m*texas$yield + b
+texas$color <- terrain.colors(ncolors)[round(texas$index)]
+
+plot(trim(vista2), axes = FALSE, box = FALSE, col = rev(terrain.colors(ncolors)), zlim = c(minZ, maxZ))
+points(texas$lon, texas$lat, col = texas$color, pch = 19)
+points(texas$lon, texas$lat)
+```
+
+## Transform
+
+1. Gen4 Display Yield: Convert from SpatialPolygonsDataFrame to basic Data Frame and smooth
+
+```{r}
+# repeated later with most up-to-date version of raster
+g4d_data <- rasterToPolygons(g4d2) 
+g4d_data <- spTransform(g4d_data, CRS(geo.prj)) # already using "correct" CRS?
+
+g4d_data_df <- as.data.frame(g4d_data, xy = TRUE)
+g4d_data_df$lon <- coordinates(g4d_data)[ , 1]
+g4d_data_df$lat <- coordinates(g4d_data)[ , 2]
+names(g4d_data_df) <- c("G4D_Yield", "lon", "lat")
+
+sim <- g4d_data_df
+```
+
+```{r}
+sim$yield1 <- sim$G4D_Yield
+
+per_nbs  <- params$pn # percent of epochs used for number of basis splines (bs)
+nbs <- round(per_nbs*nrow(sim))
+#cat('Adjusting yield using Generalized Additive Model (GAM) smoothing with bs =', nbs, '\n')
+
+# try rescaling within GAM using 'log(ycf)' - not 'ycf'
+
+fit <- gam(log(yield1) ~ s(lon, lat, k = nbs), data = sim, method = "REML")
+#print(summary(fit))
+sim$yield2 <- as.numeric(exp(predict(fit, data.frame(lon = sim$lon, lat = sim$lat), se.fit = FALSE, type = "response")))
+```
+
+```{r}
+#gam.check(fit, pch = 19, cex = 0.3)
+```
+
+```{r}
+#sim$yield3 <- sim$yield2 # initialize
+
+adjValue <- function(y0, m0, m1) {
+  y1 <- y0*m1/m0
+}
+
+MeanVal0 <- mean(sim$yield1, na.rm = TRUE)
+MeanVal1 <- mean(sim$yield2, na.rm = TRUE)
+
+sim$yield3 <- with(sim, adjValue(yield2, MeanVal1, MeanVal0))
+
+sim$Adj_Yield <- sim$yield3 
+
+# remove intermediate values
+sim$yield1 <- NULL
+sim$yield2 <- NULL
+sim$yield3 <- NULL
+```
+
+Convert As Harvested yield to a raster map
+
+```{r}
+# grd <- expand.grid(
+#   x = seq(min(sim$lon, na.rm = TRUE), max(sim$lon, na.rm = TRUE), length = nrow(vista2)), 
+#   y = seq(min(sim$lat, na.rm = TRUE), max(sim$lat, na.rm = TRUE), length = ncol(vista2))
+# )
+grd <- expand.grid(
+  x = seq(min(sim$lon, na.rm = TRUE), max(sim$lon, na.rm = TRUE), length = ncol(vista2)), 
+  y = seq(min(sim$lat, na.rm = TRUE), max(sim$lat, na.rm = TRUE), length = nrow(vista2))
+)
+
+
+res <- with(sim,
+  interpp(
+    lon, 
+    lat, 
+    G4D_Yield, 
+    xo = grd$x, 
+    yo = grd$y, 
+    duplicate = "mean"
+  )
+)
+
+G4D_Yield_ras <- with(res, 
+  raster(
+    matrix(z, ncol = ncol(vista2), nrow = nrow(vista2), byrow = TRUE), 
+    #matrix(z, ncol = ncol(vista2), nrow = nrow(vista2), byrow = FALSE), 
+    xmn = min(x), 
+    xmx = max(x),
+    ymn = min(y), 
+    ymx = max(y)
+  )
+)
+```
+
+```{r}
+G4D_Yield_ras <- flip(G4D_Yield_ras, direction = 'y')
+plot(trim(G4D_Yield_ras), axes = FALSE, box = FALSE)
+G4D_Yield_ras
+```
+
+```{r}
+#g4d2 <- projectRaster(g4d, crs = geo.prj)
+G4D_Yield_ras2 <- G4D_Yield_ras
+minZ <- min(minValue(G4D_Yield_ras2), min(texas$yield, na.rm = TRUE))
+maxZ <- max(maxValue(G4D_Yield_ras2), max(texas$yield, na.rm = TRUE))
+#texas$color <- terrain.colors(ncolors)[round((texas$yield - minZ)/(maxZ - minZ)*ncolors)]
+m <- (1 - 100)/(maxZ - minZ)
+b <- 1 - m*maxZ
+texas$index <- m*texas$yield + b
+texas$color <- terrain.colors(ncolors)[round(texas$index)]
+
+plot(trim(G4D_Yield_ras2), axes = FALSE, box = FALSE, col = rev(terrain.colors(ncolors)), zlim = c(minZ, maxZ))
+points(texas$lon, texas$lat, col = texas$color, pch = 19)
+points(texas$lon, texas$lat)
+```
+
+Convert Post-cal yield to a raster map
+
+```{r}
+# grd <- expand.grid(
+#   x = seq(min(sim$lon, na.rm = TRUE), max(sim$lon, na.rm = TRUE), length = dim(ndvi)[1]), 
+#   y = seq(min(sim$lat, na.rm = TRUE), max(sim$lat, na.rm = TRUE), length = dim(ndvi)[2])
+# )
+
+res <- with(sim,
+  interpp(
+    lon, 
+    lat, 
+    Adj_Yield, 
+    xo = grd$x, 
+    yo = grd$y, 
+    duplicate = "mean"
+  )
+)
+
+Adj_Yield_ras <- with(res, 
+  raster(
+    #matrix(z, ncol = dim(vista2)[1], nrow = dim(vista2)[2], byrow = TRUE), 
+    matrix(z, ncol = ncol(vista2), nrow = nrow(vista2), byrow = TRUE), 
+    xmn = min(x), 
+    xmx = max(x),
+    ymn = min(y), 
+    ymx = max(y)
+  )
+)
+```
+
+```{r}
+Adj_Yield_ras <- flip(Adj_Yield_ras, direction = 'y')
+plot(trim(Adj_Yield_ras), axes = FALSE, box = FALSE)
+Adj_Yield_ras
+```
+
+
+```{r}
+#g4d2 <- projectRaster(g4d, crs = geo.prj)
+Adj_Yield_ras2 <- Adj_Yield_ras
+minZ <- min(minValue(Adj_Yield_ras2), min(texas$yield, na.rm = TRUE))
+maxZ <- max(maxValue(Adj_Yield_ras2), max(texas$yield, na.rm = TRUE))
+#texas$color <- terrain.colors(ncolors)[round((texas$yield - minZ)/(maxZ - minZ)*ncolors)]
+m <- (1 - 100)/(maxZ - minZ)
+b <- 1 - m*maxZ
+texas$index <- m*texas$yield + b
+texas$color <- terrain.colors(ncolors)[round(texas$index)]
+
+plot(trim(Adj_Yield_ras2), axes = FALSE, box = FALSE, col = rev(terrain.colors(ncolors)), zlim = c(minZ, maxZ))
+points(texas$lon, texas$lat, col = texas$color, pch = 19)
+points(texas$lon, texas$lat)
+```
+
+2. Vista Yield - used as baseline dimensions for other yield maps
+
+```{r}
+# messes up the texas points ?
+#extent(G4D_Yield_ras) <- extent(vista2)
+#G4D_Yield_ras2 <- resample(G4D_Yield_ras, vista2)
+
+#extent(Adj_Yield_ras) <- extent(vista2)
+#Adj_Yield_ras2 <- resample(Adj_Yield_ras, vista2)
+```
+
+
+```{r}
+#g4d2 <- projectRaster(g4d, crs = geo.prj)
+#G4D_Yield_ras2 <- G4D_Yield_ras
+minZ <- min(minValue(G4D_Yield_ras2), min(texas$yield, na.rm = TRUE))
+maxZ <- max(maxValue(G4D_Yield_ras2), max(texas$yield, na.rm = TRUE))
+#texas$color <- terrain.colors(ncolors)[round((texas$yield - minZ)/(maxZ - minZ)*ncolors)]
+m <- (1 - 100)/(maxZ - minZ)
+b <- 1 - m*maxZ
+texas$index <- m*texas$yield + b
+texas$color <- terrain.colors(ncolors)[round(texas$index)]
+
+#plot(trim(G4D_Yield_ras2), axes = FALSE, box = FALSE, col = rev(terrain.colors(ncolors)), zlim = c(minZ, maxZ))
+plot(G4D_Yield_ras2, axes = FALSE, box = FALSE, col = rev(terrain.colors(ncolors)), zlim = c(minZ, maxZ))
+points(texas$lon, texas$lat, col = texas$color, pch = 19)
+points(texas$lon, texas$lat)
+```
+
+```{r}
+#g4d2 <- projectRaster(g4d, crs = geo.prj)
+#Adj_Yield_ras2 <- Adj_Yield_ras
+minZ <- min(minValue(Adj_Yield_ras2), min(texas$yield, na.rm = TRUE))
+maxZ <- max(maxValue(Adj_Yield_ras2), max(texas$yield, na.rm = TRUE))
+#texas$color <- terrain.colors(ncolors)[round((texas$yield - minZ)/(maxZ - minZ)*ncolors)]
+m <- (1 - 100)/(maxZ - minZ)
+b <- 1 - m*maxZ
+texas$index <- m*texas$yield + b
+texas$color <- terrain.colors(ncolors)[round(texas$index)]
+
+plot(trim(Adj_Yield_ras2), axes = FALSE, box = FALSE, col = rev(terrain.colors(ncolors)), zlim = c(minZ, maxZ))
+points(texas$lon, texas$lat, col = texas$color, pch = 19)
+points(texas$lon, texas$lat)
+```
+
+Add As Harvested Yield to Ground Truth Yield  data frame
+
+```{r}
+# moved to before spatial join? and used latest version of raster?
+# Transform geoTIF data to WGS84 projection 
+crs(G4D_Yield_ras2) <- geo.prj
+g4d_data <- rasterToPolygons(G4D_Yield_ras2) 
+g4d_data <- spTransform(g4d_data, CRS(geo.prj)) # already using "correct" CRS?
+#plot(g4d_data)
+g4d_data
+```
+
+```{r}
+# Create a SpatialPointsDataFrame from CSV data 
+xy <- texas[ , c("lon", "lat")] 
+spdf <- SpatialPointsDataFrame(coords = xy, data = texas, proj4string = CRS(geo.prj)) 
+
+# Spatially join raster image and CSV data 
+joinedDataSet <- point.in.poly(spdf, g4d_data) 
+#joinedDataSet <- point.in.poly(spdf, G4D_Yield_ras2) # wrong class
+texas <- data.frame(joinedDataSet@data)
+
+texas <- texas %>% dplyr::rename(AsHarv = layer)
+```
+
+Add Post-cal Yield to Ground Truth Yield  data frame
+
+```{r}
+crs(Adj_Yield_ras2) <- geo.prj
+adj_data <- rasterToPolygons(Adj_Yield_ras2) 
+adj_data <- spTransform(adj_data, CRS(geo.prj)) # already using "correct" CRS?
+adj_data
+```
+
+```{r}
+# Create a SpatialPointsDataFrame from CSV data 
+#xy <- texas[ , c("lon", "lat")] 
+spdf <- SpatialPointsDataFrame(coords = xy, data = texas, proj4string = CRS(geo.prj)) 
+
+# Spatially join raster image and CSV data 
+joinedDataSet <- point.in.poly(spdf, adj_data) 
+texas <- data.frame(joinedDataSet@data)
+
+texas <- texas %>% dplyr::rename(PostCal = layer)
+```
+
+Add Predicted Yield to Ground Truth Yield data frame
+
+```{r}
+# Create a SpatialPointsDataFrame from CSV data 
+#xy <- texas[ , c("lon", "lat")] 
+spdf <- SpatialPointsDataFrame(coords = xy, data = texas, proj4string = CRS(geo.prj)) 
+
+# Spatially join raster image and CSV data 
+joinedDataSet <- point.in.poly(spdf, vista2_data) 
+texas <- data.frame(joinedDataSet@data)
+
+predVar <- gsub(".TIF", "", params$file2)
+predVar <- gsub("-", ".", predVar) # "-" not allowed in raster data frame?
+texas <- texas %>% dplyr::rename(Predicted = predVar)
+```
+
+```{r}
+#Remove cells from Predicted not in As Harvested?
+#vista2 <- vista2[!is.na(Adj_Yield_ras2)]
+#extent(vista2) <- extent(Adj_Yield_ras2)
+#vista2 <- vista2[Adj_Yield_ras2]
+#plot(vista2)
+#plot(trim(vista2), axes = FALSE, box = FALSE, col = rev(terrain.colors(ncolors)), zlim = c(minZ, maxZ))
+#vista2
+```
+
+## Visualize
+
+**As Harvested, Post-cal and Predicted Yield (t/ha) - Range limited to min & max of Predicted values**
+
+```{r}
+zLimit1 <- cellStats(vista2, 'min')     # 3
+zLimit2 <- cellStats(vista2, 'max')     # 3
+
+G4D_Yield_plt <- G4D_Yield_ras2
+G4D_Yield_plt[G4D_Yield_plt < zLimit1] <-  zLimit1
+G4D_Yield_plt[G4D_Yield_plt > zLimit2] <-  zLimit2
+
+Adj_Yield_plt <- Adj_Yield_ras2
+Adj_Yield_plt[Adj_Yield_plt < zLimit1] <-  zLimit1
+Adj_Yield_plt[Adj_Yield_plt > zLimit2] <-  zLimit2
+
+n_color <- 100
+
+p1 <- levelplot(trim(G4D_Yield_plt),  margin=FALSE, colorkey=FALSE, xlab="", ylab="", scales=list(x=list(draw=FALSE), y=list(draw=FALSE)), main = "As Harvested", par.settings = list(axis.line = list(col = "transparent"), 
+          strip.background = list(col = 'transparent'), 
+          strip.border = list(col = 'transparent')), col.regions=rev(terrain.colors(n_color)), at=seq(zLimit1, zLimit2, length.out=n_color))
+
+p2 <- levelplot(trim(Adj_Yield_plt), margin=FALSE, colorkey=FALSE, xlab="", ylab="", scales=list(x=list(draw=FALSE), y=list(draw=FALSE)), main = "Post-cal", par.settings = list(axis.line = list(col = "transparent"), 
+          strip.background = list(col = 'transparent'), 
+          strip.border = list(col = 'transparent')), col.regions=rev(terrain.colors(n_color)), at=seq(zLimit1, zLimit2, length.out=n_color))
+
+p3 <- levelplot(trim(vista2), margin=FALSE, colorkey=FALSE, xlab="", ylab="", scales=list(x=list(draw=FALSE), y=list(draw=FALSE)), main = "Predicted", par.settings = list(axis.line = list(col = "transparent"), 
+          strip.background = list(col = 'transparent'), 
+          strip.border = list(col = 'transparent')), col.regions=rev(terrain.colors(n_color)), at=seq(zLimit1, zLimit2, length.out=n_color))
+
+grid.arrange(p1, p2, p3, ncol = 3, widths = c(3.33, 3.33, 3.33))
+```
+
+Add points for visually comparing to Ground Truth values
+
+Original Version - points appear to be at different locations and point border color changes
+
+```{r}
+minZ <- min(zLimit1, min(texas$yield, na.rm = TRUE))
+maxZ <- max(zLimit2, max(texas$yield, na.rm = TRUE))
+m <- (1 - 100)/(maxZ - minZ)
+b <- 1 - m*maxZ
+texas$index <- m*texas$yield + b
+texas$color <- terrain.colors(ncolors)[round(texas$index)]
+
+#n_color <- 100
+
+df <- data.frame(lat = texas$lat, lon = texas$lon, z = texas$yield)
+coordinates(df) <- ~lon+lat
+crs(df) <- geo.prj
+
+p1 <- levelplot(
+  trim(G4D_Yield_plt),  
+  margin = FALSE, 
+  colorkey = FALSE, 
+  xlab = "", 
+  ylab = "", 
+  scales = list(x = list(draw = FALSE), y = list(draw=FALSE)), 
+  main = "As Harvested", 
+  par.settings = list(
+    axis.line = list(col = "transparent"), 
+    strip.background = list(col = 'transparent'), 
+    strip.border = list(col = 'transparent')
+    ), 
+  col.regions = rev(terrain.colors(n_color)), 
+  at = seq(minZ, maxZ, length.out = n_color)) +
+  spplot(df["z"], pch = 19, col.regions = rev(terrain.colors(n_color)), auto.key=FALSE, par.settings = list(axis.line = list(col = 'transparent')), cex = 1) + 
+  spplot(df["z"], pch = 1, auto.key=FALSE, par.settings = list(axis.line = list(col = 'transparent')), cex = 1, col = "black")
+
+p2 <- levelplot(
+  trim(Adj_Yield_plt), 
+  margin = FALSE, 
+  colorkey = FALSE, 
+  xlab = "", 
+  ylab = "", 
+  scales = list(x = list(draw = FALSE), y = list(draw = FALSE)), 
+  main = "Post-cal", 
+  par.settings = list(
+    axis.line = list(col = "transparent"), 
+    strip.background = list(col = 'transparent'), 
+    strip.border = list(col = 'transparent')
+  ), 
+  col.regions = rev(terrain.colors(n_color)), 
+  at = seq(minZ, maxZ, length.out=n_color)) +
+  spplot(df["z"], pch = 19, col.regions = rev(terrain.colors(n_color)), auto.key=FALSE, par.settings = list(axis.line = list(col = 'transparent')), cex = 1) + 
+  spplot(df["z"], pch = 1, auto.key=FALSE, par.settings = list(axis.line = list(col = 'transparent')), cex = 1, col = "black")
+
+p3 <- levelplot(
+  trim(vista2), 
+  margin = FALSE, 
+  colorkey = FALSE, 
+  xlab = "", 
+  ylab = "", 
+  scales = list(x = list(draw = FALSE), y = list(draw = FALSE)), 
+  main = "Predicted", 
+  par.settings = list(
+    axis.line = list(col = "transparent"), 
+    strip.background = list(col = 'transparent'), 
+    strip.border = list(col = 'transparent')
+  ), 
+  col.regions = rev(terrain.colors(n_color)), 
+  at = seq(minZ, maxZ, length.out = n_color)) +
+  spplot(df["z"], pch = 19, col.regions = rev(terrain.colors(n_color)), auto.key=FALSE, par.settings = list(axis.line = list(col = 'transparent')), cex = 1) + 
+  spplot(df["z"], pch = 1, auto.key = FALSE, par.settings = list(axis.line = list(col = 'transparent')), cex = 1, col = "black")
+
+grid.arrange(p1, p2, p3, ncol = 3, widths = c(3.33, 3.33, 3.33))
+```
+
+Revised Version - points are at in the same locations but some are outside the plot area of As Harvested and Post-cal (however point borders remain black)
+
+```{r}
+# https://stackoverflow.com/questions/33227182/how-to-set-use-ggplot2-to-map-a-raster
+
+test_spdf1 <- as(G4D_Yield_plt, "SpatialPixelsDataFrame")
+test_spdf2 <- as(Adj_Yield_plt, "SpatialPixelsDataFrame")
+test_spdf3 <- as(vista2       , "SpatialPixelsDataFrame")
+
+test_df1 <- as.data.frame(test_spdf1)
+test_df2 <- as.data.frame(test_spdf2)
+test_df3 <- as.data.frame(test_spdf3)
+
+test_df1$source <- "As Harvested"
+test_df2$source <- "Post-cal"
+test_df3$source <- "Predicted"
+
+colnames(test_df1) <- c("value", "x", "y", "source")
+colnames(test_df2) <- c("value", "x", "y", "source")
+colnames(test_df3) <- c("value", "x", "y", "source")
+
+test_df <- rbind(test_df1, test_df2, test_df3)
+
+minX <- test_df$x %>% min(., na.rm = TRUE)
+maxX <- test_df$x %>% max(., na.rm = TRUE)
+minY <- test_df$y %>% min(., na.rm = TRUE)
+maxY <- test_df$y %>% max(., na.rm = TRUE)
+
+fill_range <- c(minZ, maxZ)
+```
+
+```{r}
+p1 <- ggplot() +  
+  geom_tile(data = test_df1, aes(x=x, y=y, fill=value), alpha = 0.8) + 
+  #scale_fill_viridis() +
+  scale_fill_gradientn(colours = rev(terrain.colors(n_color)), limits = fill_range) +
+  scale_color_gradientn(colours = rev(terrain.colors(n_color)), limits = fill_range) +
+  #coord_equal() +
+  coord_map() +
+  theme_map() +
+  theme(plot.title = element_text(hjust = 0.5), legend.position="none") +
+  geom_point(data = texas, aes(x = lon, y = lat, color = yield), pch = 19, size = 2) +
+  geom_point(data = texas, aes(x = lon, y = lat), pch = 1, color = "black", size = 2) +
+  scale_x_continuous(limits = c(minX, maxX)) +
+  scale_y_continuous(limits = c(minY, maxY)) +
+  labs(title = "As Harvested")
+#p1
+
+p2 <- ggplot() +  
+  geom_tile(data = test_df2, aes(x=x, y=y, fill=value), alpha=0.8) + 
+  #scale_fill_viridis() +
+  scale_fill_gradientn(colours = rev(terrain.colors(n_color)), limits = fill_range) +
+  scale_color_gradientn(colours = rev(terrain.colors(n_color)), limits = fill_range) +
+  #coord_equal() +
+  coord_map() +
+  theme_map() +
+  theme(plot.title = element_text(hjust = 0.5), legend.position="none") +
+  geom_point(data = texas, aes(x = lon, y = lat, color = yield), pch = 19, size = 2) +
+  geom_point(data = texas, aes(x = lon, y = lat), pch = 1, color = "black", size = 2) +
+  scale_x_continuous(limits = c(minX, maxX)) +
+  scale_y_continuous(limits = c(minY, maxY)) +
+  labs(title = "Post-cal")
+#p2
+
+p3 <- ggplot() +  
+  geom_tile(data = test_df3, aes(x=x, y=y, fill=value), alpha=0.8) + 
+  #scale_fill_viridis() +
+  scale_fill_gradientn(colours = rev(terrain.colors(n_color)), limits = fill_range) +
+  scale_color_gradientn(colours = rev(terrain.colors(n_color)), limits = fill_range) +
+  #coord_equal() +
+  coord_map() +
+  theme_map() +
+  theme(plot.title = element_text(hjust = 0.5), legend.position="none") +
+  geom_point(data = texas, aes(x = lon, y = lat, color = yield), pch = 19, size = 2) +
+  geom_point(data = texas, aes(x = lon, y = lat), pch = 1, color = "black", size = 2) +
+  scale_x_continuous(limits = c(minX, maxX)) +
+  scale_y_continuous(limits = c(minY, maxY)) +
+  labs(title = "Predicted")
+#p3
+
+grid.arrange(p1, p2, p3, ncol = 3, widths = c(3.33, 3.33, 3.33))
+```
+
+Ground Truth yield vs. As Harvested, Post-cal, and Predicted yields
+
+```{r}
+texas %>%
+  dplyr::select(yield, AsHarv, PostCal, Predicted) %>%
+  ggpairs()
+```
+
+Black line: Intercept = 0 and Slope = 1 (perfect alignment)
+
+Red line: Intercept = 0 and Slope determined by data
+
+```{r, fig.width=8.5, fig.height=8.5}
+comparePlot <- function(x, y, xname, yname, scaleMin, scaleMax) {
+  df <- data.frame(x = x, y = y)
+
+  p <- ggplot(data = df, aes(x, y)) + 
+    labs(title = paste(yname, "vs", xname), x = xname, y = yname) + 
+    geom_smooth(method = "lm", formula = y ~ x - 1, size = 0.5, color = "red", fullrange = TRUE) +
+    geom_abline(slope = 1, intercept = 0, color = "black") +
+    geom_point(alpha = 1, color = "red") +
+    #scale_x_continuous(c(scaleMin, scaleMax), expand = c(0, 0)) +
+    #scale_y_continuous(c(scaleMin, scaleMax), expand = c(0, 0)) +
+    coord_cartesian(xlim = c(scaleMin, scaleMax), ylim = c(scaleMin, scaleMax), expand = TRUE) +
+    theme(aspect.ratio = 1) +
+    theme_bw()
+  print(p)
+}
+
+minXY <- 1
+maxXY <- 8
+
+comparePlot(texas$AsHarv   , texas$yield, "As Harvested", "Ground Truth", minXY, maxXY)
+comparePlot(texas$PostCal  , texas$yield, "Post-cal"    , "Ground Truth", minXY, maxXY)
+comparePlot(texas$Predicted, texas$yield, "Predicted"   , "Ground Truth", minXY, maxXY)
+```
+
+## Model
+
+Ground Truth yield vs. As Harvested yield
+
+```{r}
+summary(lm(yield ~ AsHarv - 1, data = texas))
+```
+
+Ground Truth yield vs. Post-cal yield
+
+```{r}
+summary(lm(yield ~ PostCal - 1, data = texas))
+```
+
+Ground Truth yield vs. Predicted yield
+
+```{r}
+summary(lm(yield ~ Predicted - 1, data = texas))
+```
+
+## Communicate
+
+```{r communicate}
+
+```
+

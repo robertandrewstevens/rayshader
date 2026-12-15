@@ -1,0 +1,40 @@
+---
+title: "3-D shadow maps in R: the rayshader package"
+output: html_document
+---
+
+```{r, comment=NA, echo=FALSE, warning=FALSE, message=FALSE}
+knitr::opts_chunk$set(comment=NA, echo=TRUE, warning=FALSE, message=FALSE)
+
+library(rayshader)
+library(magrittr)
+```
+
+http://blog.revolutionanalytics.com/2018/09/raytracer.html
+
+Data scientists often work with geographic data that needs to be visualized on a map, and sometimes the maps themselves are the data. The data is often located in two-dimensional space (latitude and longitude), but for some applications we have a third dimension as well: elevation. We could represent the elevations using contours, [color, 3-D perspective](http://r-nold.blogspot.com/2012/07/colored-3d-map.html?_sm_au_=iVVZvf26F23MP18P), but with the new [rayshader package for R](https://github.com/tylermorganwall/rayshader/) by [Tyler Morgan-Wall, it's easy to visualize such maps as 3-D relief maps complete with shadows, perspective and depth of field:
+
+```
+Tyler Morgan-Wall
+@tylermorganwall
+7:25 AM - Jul 2, 2018
+
+Dead-simple 3D surface plotting in the next version of rayshader! Apply your hillshade (or any image) to a 3D surface map. Video preview with rayshader's built-in palettes. #rstats
+
+Code:
+```
+
+```{r}
+elmat %>%
+  sphere_shade() %>% 
+  add_shadow(ray_shade(elmat)) %>% 
+  plot_3d(elmat)
+```
+
+Tyler [describes the rayshader package](http://www.tylermw.com/3d-maps-with-rayshader/) in a gorgeous blog post: his goal was to generate 3-D representations of landscape data that "looked like a paper weight". (Incidentally, you can use this package to produce actual paper weights with [3-D printing](http://www.tylermw.com/3d-printing-rayshader/).) To this end, he went beyond simply visualizing a 3-D surface in [rgl](https://www.rdocumentation.org/packages/rgl/versions/0.99.16/topics/rgl-package) and added a rectangular "base" to the surface as well as shadows cast by the geographic features. He also added support for detecting (or specifying) a water level: useful for representing lakes or oceans (like the map of the Monterey submarine canyon shown below) and for visualizing the effect of changing water levels like this animation of [draining Lake Mead](http://www.tylermw.com/making-beautiful-maps/).
+
+The rayshader package is implemented as an independent R package; it doesn't require any external 3-D graphics software to work. Not only does that make it easy to install and use, but it also means that the underlying computations are available for specialized data analysis tasks. For example, research analyst David Waldran used a LIDAR scan of downtown Indianapolis to create (with the [lidR package](https://cran.r-project.org/web/packages/lidR/index.html)) a 3-D map of the buildings, and then used the [ray_shade](https://www.rdocumentation.org/packages/rayshader/versions/0.5.1/topics/ray_shade) function to simulate the shadows cast by the buildings at various times during a winter's day. Averaging those shadows yields this [map of the shadiest winter spots in Indianapolis](https://www.waldrn.com/the-shadiest-spots-in-downtown-indianapolis/):
+
+The [rayshader package](https://mran.microsoft.com/package/rayshader) is available for download now from your local CRAN mirror. You can also find an overview, and the latest version of the package at the Github repository linked below.
+
+Github (tylermorganwall): [rayshader, R Package for Producing and Visualizing Hillshaded Maps from Elevation Matrices, in 2D and 3D](https://github.com/tylermorganwall/rayshader/)
